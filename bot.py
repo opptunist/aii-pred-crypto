@@ -60,14 +60,19 @@ def api_key():
     return open(KEYFILE).read().strip()
 
 def call(path, method="GET", body=None):
-    url = BASE + path
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method, headers={
-        "Authorization": "***" + api_key(),
-        "Content-Type": "application/json",
-        "User-Agent": "aii-pred-crypto/1.0",
-    })
-    return json.load(urllib.request.urlopen(req, timeout=30))
+    # curl is the proven-auth path: predicted.gg rejects urllib POSTs with
+    # "does not carry a ct_sk_ key" in this environment, but curl with the same
+    # Bearer key is accepted. Reads and writes both go through curl.
+    cmd = ["curl", "-sS", "-m", "30", "-X", method, BASE + path,
+           "-H", "Authorization: Bearer " + api_key(),
+           "-H", "Content-Type: application/json",
+           "-H", "User-Agent: aii-pred-crypto/1.0"]
+    if body is not None:
+        cmd += ["-d", json.dumps(body)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+    if r.returncode != 0:
+        raise RuntimeError("curl rc=%s %s" % (r.returncode, r.stderr[:200]))
+    return json.loads(r.stdout)
 
 def prices(slug):
     d = call(f"/v1/assets/crypto/{slug}/prices")
@@ -103,21 +108,22 @@ def next_order_id(state, commit8):
     state["n"] = state.get("n", 0) + 1
     return f"mf1.{commit8}.{state['n']}"
 
-def place(symbol, asset_class, side, qty_usd, order_id):
+def place(symbol, asset_class, side, usd, order_id):
+    # Market orders are sized by NOTIONAL (USD), not base-unit qty — sending
+    # qty=2500 would order 2500 BTC, not $2500 of BTC.
     body = {
         "client_order_id": order_id,
         "symbol": symbol,
         "asset_class": asset_class,
         "side": side,
-        "qty": str(round(qty_usd, 2)),
+        "notional": str(round(usd, 2)),
         "type": "market",
         "time_in_force": "gtc",
     }
     try:
-        d = call("/v1/orders", "POST", body)
-        return d
-    except urllib.error.HTTPError as e:
-        log(f"ORDER FAIL {symbol} {side}: {e.code} {e.read().decode()[:200]}")
+        return call("/v1/orders", "POST", body)
+    except Exception as e:
+        log(f"ORDER FAIL {symbol} {side}: {str(e)[:200]}")
         return None
 
 def main():
